@@ -14,6 +14,7 @@
 import argparse
 import http.client
 import json
+import math
 import os
 import sys
 import time
@@ -128,6 +129,57 @@ def fetch_superchargers():
     return out
 
 
+SAME_SITE_KM = 0.5  # 두 목록의 좌표가 이 거리 안이면 같은 슈퍼차저로 봄
+
+
+def merge_tesla(stations, superchargers):
+    """공공데이터의 테슬라 충전소를 NACS 목록에서 빼서 슈퍼차저 목록에 합칩니다.
+
+    공공데이터(한글 이름·주소)를 우선하고, supercharge.info 에만 있는 곳은 그대로 둡니다.
+    테슬라는 실시간 상태를 제공하지 않아(모두 상태미확인) NACS 충전가능 집계에서 제외합니다.
+    """
+    tesla = [s for s in stations if "테슬라" in s["busi"]]
+    if not tesla:
+        return stations, superchargers
+
+    def km(a, b):
+        kx = 111.32 * math.cos(math.radians(a["lat"]))
+        return math.hypot((a["lat"] - b["lat"]) * 110.57, (a["lng"] - b["lng"]) * kx)
+
+    near = sorted(
+        (d, i, j)
+        for i, t in enumerate(tesla)
+        for j, c in enumerate(superchargers)
+        if (d := km(t, c)) <= SAME_SITE_KM
+    )
+    match, used = {}, set()
+    for _, i, j in near:  # 가까운 것부터 1:1 로 짝지음
+        if i not in match and j not in used:
+            match[i] = superchargers[j]
+            used.add(j)
+
+    merged = []
+    for i, t in enumerate(tesla):
+        c = match.get(i, {})
+        kws = [float(x["kw"]) for x in t["chargers"] if str(x["kw"]).replace(".", "", 1).isdigit()]
+        merged.append(
+            {
+                "id": t["id"],
+                "name": t["name"].strip(),
+                "addr": t["addr"],
+                "lat": t["lat"],
+                "lng": t["lng"],
+                "stalls": len(t["chargers"]),
+                "kw": int(max(kws, default=0)) or c.get("kw", 0),
+                "otherEVs": c.get("otherEVs"),  # None = 알 수 없음
+            }
+        )
+    covered = {j for _, _, j in near}
+    only_community = [c for j, c in enumerate(superchargers) if j not in covered]
+    print(f"슈퍼차저 합치기: 공공데이터 {len(tesla)}곳 + supercharge.info 에만 {len(only_community)}곳")
+    return [s for s in stations if "테슬라" not in s["busi"]], merged + only_community
+
+
 def update_status(key):
     path = os.path.join(HERE, "nacs.json")
     with open(path, encoding="utf-8") as f:
@@ -142,6 +194,7 @@ def update_status(key):
         if c and (c["stat"], c["upd"]) != (str(it.get("stat")), it.get("statUpdDt", "")):
             c["stat"], c["upd"] = str(it.get("stat")), it.get("statUpdDt", "")
             changed += 1
+    data["stations"], data["superchargers"] = merge_tesla(data["stations"], data.get("superchargers", []))
     data["generatedAt"] = now()
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
@@ -221,10 +274,11 @@ def main():
         except Exception:
             sc = []
 
+    nacs, sc = merge_tesla(list(stations.values()), sc)
     out = {
         "generatedAt": now(),
         "codes": sorted(nacs_codes),
-        "stations": list(stations.values()),
+        "stations": nacs,
         "superchargers": sc,
     }
     with open(os.path.join(HERE, "nacs.json"), "w", encoding="utf-8") as f:
