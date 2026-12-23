@@ -12,10 +12,12 @@
   --status        전체를 다시 받지 않고 nacs.json 의 충전 상태만 최근 변경분으로 갱신 (API 호출 2~3회)
 """
 import argparse
+import http.client
 import json
 import os
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -24,6 +26,19 @@ from datetime import datetime
 API = "https://apis.data.go.kr/B552584/EvCharger/"
 ROWS = 9999
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+EXIT_UNREACHABLE = 75  # 서버 접속 불가(일시적). 워크플로가 새 러너에서 다시 실행합니다.
+
+
+class Unreachable(Exception):
+    """재시도해도 API 서버에 닿지 않음. 인증키·한도 오류와 구분합니다."""
+
+
+def is_network_error(e):
+    if isinstance(e, urllib.error.HTTPError):
+        return e.code >= 500
+    return isinstance(e, (OSError, http.client.HTTPException))
 
 
 def load_key():
@@ -42,15 +57,18 @@ def fetch_page(key, page, op="getChargerInfo", **extra):
     q = urllib.parse.urlencode(
         {"serviceKey": key, "pageNo": page, "numOfRows": ROWS, "dataType": "JSON", **extra}
     )
+    timeout = 30 if op == "getChargerStatus" else 60
     for attempt in range(4):
         try:
-            with urllib.request.urlopen(f"{API}{op}?{q}", timeout=120) as r:
+            with urllib.request.urlopen(f"{API}{op}?{q}", timeout=timeout) as r:
                 body = r.read().decode("utf-8")
             return parse(body)
         except Exception as e:  # 네트워크 오류 등은 재시도
             if attempt == 3:
+                if is_network_error(e):
+                    raise Unreachable(str(e)) from e
                 raise
-            print(f"  재시도 {attempt + 1}: {e}")
+            print(f"  재시도 {attempt + 1}: {e}", flush=True)
             time.sleep(3 * (attempt + 1))
 
 
@@ -218,4 +236,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Unreachable as e:
+        print(f"공공데이터 서버에 접속하지 못했습니다: {e}")
+        sys.exit(EXIT_UNREACHABLE)

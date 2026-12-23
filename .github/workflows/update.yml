@@ -1,6 +1,8 @@
 # NACS 충전기 데이터 자동 갱신
 #  - 10분마다: 최근 변경된 충전 상태만 반영 (API 2~3회)
 #  - 매일 03:00 KST: 전체 충전소 목록 새로 받기 (API 약 53회)
+#  - GitHub 가 예약 실행을 자주 건너뛰어 실제로는 하루 몇 번만 돕니다.
+#  - 서버 접속 불가면 새 러너에서 최대 3번까지 다시 실행합니다(러너에 따라 접속이 안 될 때가 있음).
 # 저장소 Settings > Secrets > Actions 에 DATA_GO_KR_KEY 가 있어야 합니다.
 name: update-data
 
@@ -14,9 +16,14 @@ on:
         description: "전체 목록 다시 받기"
         type: boolean
         default: false
+      attempt:
+        description: "시도 횟수 (자동 재실행용)"
+        type: string
+        default: "1"
 
 permissions:
   contents: write
+  actions: write   # 접속 실패 시 스스로 다시 실행
 
 concurrency:
   group: update-data
@@ -25,23 +32,56 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
+    env:
+      FULL: ${{ github.event.schedule == '0 18 * * *' || inputs.full == true }}
+      ATTEMPT: ${{ inputs.attempt || '1' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Fetch
+        id: fetch
         env:
           DATA_GO_KR_KEY: ${{ secrets.DATA_GO_KR_KEY }}
           PYTHONIOENCODING: utf-8
         run: |
-          if [ "${{ github.event.schedule }}" = "0 18 * * *" ] || [ "${{ inputs.full }}" = "true" ]; then
-            python fetch_nacs.py
+          code=0
+          if [ "$FULL" = "true" ]; then
+            python fetch_nacs.py || code=$?
           else
-            python fetch_nacs.py --status
+            python fetch_nacs.py --status || code=$?
           fi
+          if [ "$code" = "75" ]; then
+            echo "unreachable=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          exit "$code"
+      - name: Retry on a new runner
+        if: steps.fetch.outputs.unreachable == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          case "$ATTEMPT" in
+            1|2)
+              echo "::warning::서버 접속 실패 ($ATTEMPT/3). 새 러너에서 다시 실행합니다."
+              gh workflow run update.yml -f full="$FULL" -f attempt="$((ATTEMPT + 1))"
+              exit 0 ;;
+          esac
+          if [ "$FULL" = "true" ]; then
+            echo "::error::전체 목록 갱신이 3번 모두 접속에 실패했습니다."
+            exit 1
+          fi
+          last=$(python -c "import json; print(json.load(open('nacs.json', encoding='utf-8'))['generatedAt'])")
+          age=$(( ($(date +%s) - $(date -d "$last +0900" +%s)) / 3600 ))
+          if [ "$age" -ge 24 ]; then
+            echo "::error::데이터가 ${age}시간째 갱신되지 않았습니다."
+            exit 1
+          fi
+          echo "::warning::3번 모두 접속 실패. 다음 예약 실행에서 다시 시도합니다 (마지막 갱신 ${age}시간 전)."
       - name: Commit
+        if: steps.fetch.outputs.unreachable != 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
