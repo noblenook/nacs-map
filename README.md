@@ -15,10 +15,11 @@
 - `python fetch_nacs.py` — 전체 목록 새로 받기 (API 약 53회, 3~5분)
 - `python fetch_nacs.py --status` — 최근 10분 상태 변경만 반영 (API 2~3회)
 - 인증키: `key.txt` 또는 환경변수 `DATA_GO_KR_KEY` (git 제외)
-- GitHub Actions(`.github/workflows/update.yml`)가 10분마다 상태, 매일 03:00 전체 목록 갱신 → 저장소 Secret `DATA_GO_KR_KEY` 필요
+- GitHub Actions(`.github/workflows/update.yml`)가 상태(10분 예약이지만 실제로는 하루 몇 번)와 전체 목록(매일 03:00 예약) 갱신 → 저장소 Secret `DATA_GO_KR_KEY` 필요
 
 ## 실시간 상태
 - 웹/앱 모두 GitHub 의 `nacs.json` 을 2~3분마다 다시 읽음
+- APK 는 가까운 충전소 10곳(경로가 있으면 경로 위 최대 40곳)의 현재 상태를 환경부 API 에서 직접 확인
 - APK 는 빌드 때 `key.txt` 의 키가 들어가, 환경부 API 에서 최근 5분 상태를 직접 받아 즉시 반영
 
 ## Android APK 빌드

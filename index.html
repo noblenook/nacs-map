@@ -205,6 +205,7 @@ let selected = new Set(store.get("ops", null) || []);
 let onlyAvail = store.get("onlyAvail", false);
 let me = null, meMarker = null;
 let route = null;          // {pts:[[lat,lng]], cum:[km], distance, duration, origin, dest}
+let shown = [];
 let baseTime = "", liveTime = null, firstLoad = true, isSample = false;
 
 function esc(t) { return String(t ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
@@ -252,7 +253,8 @@ function popupHtml(it) {
   }
   const rows = it.chargers.map(c => {
     const [label, col] = STAT[c.stat] || ["알수없음", "var(--off)"];
-    return `<tr><td>#${esc(c.id)} ${esc(TYPE[c.type] || c.type)}${c.kw ? ` · ${esc(c.kw)}kW` : ""}</td>
+    const since = updTime(c.upd);
+    return `<tr><td>#${esc(c.id)} ${esc(TYPE[c.type] || c.type)}${c.kw ? ` · ${esc(c.kw)}kW` : ""}${since ? `<div class="s">${ago(since)}부터</div>` : ""}</td>
       <td style="text-align:right"><span class="badge" style="background:${col}">${label}</span></td></tr>`;
   }).join("");
   const extra = [
@@ -263,6 +265,7 @@ function popupHtml(it) {
   ].filter(Boolean).join("<br>");
   return `<div class="pop"><h4>${esc(it.name)}</h4>
     <div class="s">${esc(it.addr)}${me ? ` · 내 위치에서 ${fmtKm(dist(me, it))}` : ""}</div>${routeLine(it)}
+    <div class="s">${it._live ? `✓ ${ago(it._live)} 확인한 상태` : "지난 정보라 지금과 다를 수 있습니다"}</div>
     <table>${rows}</table><div class="s">${extra}</div>${navLinks(it)}</div>`;
 }
 
@@ -402,17 +405,21 @@ function visible() {
 }
 function render() {
   const vis = visible();
-  cluster.clearLayers();
-  cluster.addLayers(vis.map(it => it._marker));
+  if (vis.length !== shown.length || vis.some((it, i) => it !== shown[i])) {
+    shown = vis;
+    cluster.clearLayers();
+    cluster.addLayers(vis.map(it => it._marker));
+  }
   renderSheet(vis);
 }
 function rowHtml(it, right) {
   const sub = it.kind === "sc" ? `슈퍼차저 · ${it.stalls}기${it.kw ? ` · ${it.kw}kW` : ""}`
-    : `${esc(it.op)} · 충전가능 ${it._sum.free}/${it._sum.total}기`;
+    : `${esc(it.op)} · 충전가능 ${it._sum.free}/${it._sum.total}기 · ${it._live ? `${ago(it._live)} 확인` : "지난 정보"}`;
   return `<div class="row" data-id="${esc(it.id)}"><span class="dot${it.kind === "sc" ? " sq" : ""}" style="background:${it._sum.color}"></span>
     <div class="t"><div class="n">${esc(it.name)}</div><div class="a">${sub}</div></div><div class="d">${right}</div></div>`;
 }
 function renderSheet(vis) {
+  scheduleLive();
   if (route) {
     const sc = vis.filter(i => i.kind === "sc"), nc = vis.filter(i => i.kind === "nacs");
     const scStalls = sc.reduce((a, i) => a + i.stalls, 0);
@@ -423,7 +430,7 @@ function renderSheet(vis) {
         <div class="sumcard"><div class="k"><span class="dot sq" style="background:var(--sc)"></span>슈퍼차저</div>
           <div class="v">${sc.length}곳 <small>총 ${scStalls}기</small></div></div>
         <div class="sumcard"><div class="k"><span class="dot" style="background:var(--ok)"></span>NACS</div>
-          <div class="v">${nc.length}곳 <small>충전가능 ${nFree}/${nTotal}기</small></div></div>
+          <div class="v">${nc.length}곳 <small>충전가능 ${nFree}/${nTotal}기</small></div>${nc.some(i => !i._live) ? `<div class="k">지난 정보 ${nc.filter(i => !i._live).length}곳 포함</div>` : ""}</div>
       </div>`;
     const sorted = [...vis].sort((a, b) => a._route.along - b._route.along);
     $("list").innerHTML = sorted.length ? sorted.map(it => rowHtml(it, `${fmtKm(it._route.along)}<br><small>경로+${fmtKm(it._route.off)}</small>`)).join("")
@@ -464,18 +471,25 @@ $("locate").onclick = () => locate(true).then(m => { if (m && route) map.setView
 
 // ───────── 데이터 로딩 & 실시간 갱신 ─────────
 function opName(busi) { const b = (busi || "").trim(); return OP_ALIAS[b] || b || "기타"; }
-function ago(d) { const m = Math.round((Date.now() - d) / 60000); return m < 1 ? "방금" : m < 60 ? `${m}분 전` : `${Math.floor(m / 60)}시간 전`; }
+function ago(d) { const m = Math.round((Date.now() - d) / 60000); return m < 1 ? "방금" : m < 60 ? `${m}분 전` : m < 2880 ? `${Math.floor(m / 60)}시간 전` : `${Math.floor(m / 1440)}일 전`; }
+// "20261223145552"(한국 시각) → 시각(ms)
+function updTime(u) { const m = /^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)$/.exec(u || ""); return m ? Date.parse(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}+09:00`) : null; }
 function showMeta() {
   const nc = items.filter(i => i.kind === "nacs"), sc = items.length - nc.length;
   const base = new Date(baseTime.replace(" ", "T") + ":00+09:00");
-  const t = liveTime && liveTime > base ? liveTime : base;
-  $("meta").textContent = `${isSample ? "⚠️ 샘플 · " : ""}NACS ${nc.length}곳 · 슈퍼차저 ${sc}곳 · 상태 ${isNaN(t) ? baseTime : ago(t)}${liveTime ? " · 실시간" : ""}`;
+  $("meta").textContent = `${isSample ? "⚠️ 샘플 · " : ""}NACS ${nc.length}곳 · 슈퍼차저 ${sc}곳 · ${liveTime ? `실시간 연결 ${ago(liveTime)}` : `데이터 ${isNaN(base) ? baseTime : ago(base)}`}`;
   $("meta").classList.toggle("warn", isSample);
 }
 function refreshItem(it) {
   const prev = it._sum; it._sum = summary(it);
   if (!prev || prev.free !== it._sum.free || prev.color !== it._sum.color) it._marker.setIcon(iconFor(it));
   if (it._marker.isPopupOpen()) it._marker.getPopup().setContent(popupHtml(it));
+}
+// 실시간으로 받은 더 최신 상태를 GitHub 의 예전 값으로 덮어쓰지 않음
+function keepNewer(o, n) {
+  if (n.kind !== "nacs") return;
+  const prev = new Map(o.chargers.map(c => [c.id, c]));
+  for (const c of n.chargers) { const p = prev.get(c.id); if (p && (p.upd || "") >= (c.upd || "")) { c.stat = p.stat; c.upd = p.upd; } }
 }
 async function loadData() {
   const r = await fetch(DATA_URL + (DATA_URL === REMOTE ? `?t=${Math.floor(Date.now() / 60000)}` : ""), { cache: "no-store" });
@@ -487,7 +501,7 @@ async function loadData() {
   ];
   items = fresh.map(n => {
     const o = old.get(n.id);
-    if (o) { Object.assign(o, n); refreshItem(o); return o; }
+    if (o) { keepNewer(o, n); Object.assign(o, n); refreshItem(o); return o; }
     n._sum = summary(n);
     n._marker = L.marker([n.lat, n.lng], { icon: iconFor(n) }).bindPopup(() => popupHtml(n));
     return n;
@@ -506,29 +520,79 @@ async function loadData() {
   if (firstLoad) { firstLoad = false; render(); locate(!route); }
   else render();
 }
+// ── 실시간 상태 (APK 전용, 환경부 API 직접 조회) ──
+//  1) fetchStation: 화면·경로에 보이는 충전소의 현재 상태를 한 곳씩 확인 → _live(확인 시각)
+//  2) liveStatus: 2분마다 전국의 최근 5분 변경분을 받아, 이미 확인한 곳을 최신으로 유지
+const EV_API = "https://apis.data.go.kr/B552584/EvCharger/";
+async function evApi(op, params) {
+  const q = new URLSearchParams({ serviceKey: LIVE_KEY, numOfRows: 9999, dataType: "JSON", ...params });
+  const r = await fetch(EV_API + op + "?" + q);
+  if (!r.ok) throw new Error("ev " + r.status);
+  const d = await r.json();
+  if (d.resultCode && d.resultCode !== "00") throw new Error("ev " + d.resultCode);
+  const arr = (d.items && d.items.item) || [];
+  return { total: +d.totalCount || 0, list: Array.isArray(arr) ? arr : [arr] };
+}
+async function fetchStation(it) {
+  it._tried = Date.now();
+  const { list } = await evApi("getChargerInfo", { pageNo: 1, statId: it.id });
+  const byId = new Map(list.filter(x => x.statId === it.id).map(x => [x.chgerId, x]));
+  if (!byId.size) return;
+  for (const c of it.chargers) {
+    const x = byId.get(c.id);
+    if (x) { c.stat = String(x.stat); c.upd = x.statUpdDt || ""; } else c.stat = "9";
+  }
+  it._live = Date.now();
+  refreshItem(it);
+}
+// 확인이 필요한 충전소: 경로가 있으면 경로 위 전부(최대 40), 없으면 가까운 10곳
+function liveTargets() {
+  const list = items.filter(it => it.kind === "nacs" && selected.has(it.op) && (!route || it._route));
+  if (route) return list.sort((a, b) => a._route.along - b._route.along).slice(0, 40);
+  const c = me || map.getCenter();
+  return list.map(it => [dist(c, it), it]).sort((a, b) => a[0] - b[0]).slice(0, 10).map(x => x[1]);
+}
+let liveT, liveBusy = false;
+function scheduleLive() { if (LIVE_KEY) { clearTimeout(liveT); liveT = setTimeout(ensureLive, 500); } }
+async function ensureLive() {
+  if (liveBusy || document.hidden) return;
+  const todo = liveTargets().filter(it => !it._live && !(Date.now() - it._tried < 60000));
+  if (!todo.length) return;
+  liveBusy = true;
+  const worker = async () => { while (todo.length) { try { await fetchStation(todo.shift()); } catch (e) { /* 1분 뒤 다시 시도 */ } } };
+  await Promise.all([worker(), worker(), worker(), worker()]);
+  liveBusy = false;
+  render();
+}
+map.on("popupopen", e => {
+  const it = LIVE_KEY && items.find(x => x._marker === e.popup._source);
+  if (it && it.kind === "nacs" && !(Date.now() - it._live < 60000) && !(Date.now() - it._tried < 10000))
+    fetchStation(it).then(() => renderSheet(visible())).catch(() => {});
+});
 async function liveStatus() {
   if (!LIVE_KEY || !items.length) return;
+  const started = Date.now();
   const idx = new Map();
   for (const it of items) if (it.kind === "nacs") for (const c of it.chargers) idx.set(it.id + "|" + c.id, [it, c]);
   const touched = new Set();
   for (let page = 1; page <= 5; page++) {
-    const q = new URLSearchParams({ serviceKey: LIVE_KEY, pageNo: page, numOfRows: 9999, period: 5, dataType: "JSON" });
-    const d = await (await fetch("https://apis.data.go.kr/B552584/EvCharger/getChargerStatus?" + q)).json();
-    let arr = (d.items && d.items.item) || []; if (!Array.isArray(arr)) arr = [arr];
-    for (const x of arr) {
+    const { total, list } = await evApi("getChargerStatus", { pageNo: page, period: 5 });
+    for (const x of list) {
       const hit = idx.get(x.statId + "|" + x.chgerId);
       if (hit && (x.statUpdDt || "") >= (hit[1].upd || "")) { hit[1].stat = String(x.stat); hit[1].upd = x.statUpdDt || ""; touched.add(hit[0]); }
     }
-    if (page * 9999 >= (+d.totalCount || 0)) break;
+    if (page * 9999 >= total) break;
   }
+  // 5분 창이 끊기지 않았으면 확인한 상태가 계속 유효, 끊겼으면(앱을 오래 닫아 둠) 다시 확인
+  for (const it of items) if (it._live) it._live = started - it._live < 4 * 60000 ? started : null;
   touched.forEach(refreshItem);
   liveTime = new Date(); showMeta();
-  renderSheet(visible());
+  render();
 }
 async function tick() {
   if (document.hidden) return;
   try { await loadData(); } catch (e) { if (firstLoad) { $("meta").textContent = "데이터를 불러오지 못했습니다. 인터넷 연결을 확인하세요"; $("meta").classList.add("warn"); } }
-  try { await liveStatus(); } catch (e) { /* 실시간 실패 시 10분 단위 데이터로 계속 */ }
+  try { await liveStatus(); } catch (e) { /* 실패하면 저장된 데이터로 계속 */ }
 }
 
 // ───────── 카카오 API ─────────
